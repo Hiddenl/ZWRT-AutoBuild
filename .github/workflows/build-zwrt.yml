@@ -31,24 +31,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: Prepare Build Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        env:
+          TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'all' }}
+        run: |
+          case "$TARGET" in
+            zte-zx279133)
+              MATRIX='[{"name":"zte-zx279133","target":"zte","subtarget":"zx279133"}]'
+              ;;
+            zx279131-generic)
+              MATRIX='[{"name":"zx279131-generic","target":"zx279131","subtarget":"generic"}]'
+              ;;
+            *)
+              MATRIX='[{"name":"zte-zx279133","target":"zte","subtarget":"zx279133"},{"name":"zx279131-generic","target":"zx279131","subtarget":"generic"}]'
+              ;;
+          esac
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build ${{ matrix.name }}
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: zte-zx279133
-            target: zte
-            subtarget: zx279133
-          - name: zx279131-generic
-            target: zx279131
-            subtarget: generic
-    if: >-
-      github.event_name != 'workflow_dispatch' ||
-      inputs.target == 'all' ||
-      inputs.target == matrix.name
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     steps:
       - name: 清理磁盘空间
@@ -138,7 +152,7 @@ jobs:
           CONFIG_TARGET_PER_DEVICE_ROOTFS=y
           EOF
 
-          if [ "${{ inputs.enable_ccache != false }}" = "true" ]; then
+          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}" = "true" ]; then
             echo "CONFIG_CCACHE=y" >> .config
           fi
 
