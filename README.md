@@ -4,10 +4,6 @@
 
 **基于 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) 上游 `next` 分支的每日全机型自动构建仓库**
 
-[[https://img.shields.io/github/actions/workflow/status/Hiddenl/ZWRT-AutoBuild/build-zwrt.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=Daily%20Build]](../../actions/workflows/build-zwrt.yml)
-[[https://img.shields.io/github/v/release/Hiddenl/ZWRT-AutoBuild?style=flat-square&logo=github&label=Release&color=2ea44f]](../../releases/latest)
-[[https://img.shields.io/badge/Upstream-fxfall%2FZWRT%20(next]-0969da?style=flat-square&logo=openwrt&logoColor=white)](https://github.com/fxfall/ZWRT)
-[[https://img.shields.io/badge/Schedule-Daily%2002%3A00%20CST-8957e5?style=flat-square&logo=clockify&logoColor=white]](#构建机制)
 
 [下载最新固件](../../releases/latest) · [查看构建日志](../../actions) · [自定义扩展](#自定义扩展) · [上游文档](https://github.com/fxfall/ZWRT)
 
