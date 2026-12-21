@@ -1,0 +1,258 @@
+name: Build ZWRT Daily
+
+on:
+  schedule:
+    # 每天北京时间 02:00（UTC 18:00）自动触发
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: '上游 fxfall/ZWRT 分支'
+        required: false
+        default: 'next'
+      target:
+        description: '编译目标架构'
+        type: choice
+        default: 'all'
+        options:
+          - all
+          - zte-zx279133
+          - zx279131-generic
+      enable_ccache:
+        description: '启用 ccache 加速增量编译'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-daily-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: zte-zx279133
+            target: zte
+            subtarget: zx279133
+          - name: zx279131-generic
+            target: zx279131
+            subtarget: generic
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.target == 'all' ||
+      inputs.target == matrix.name
+
+    steps:
+      - name: 清理磁盘空间
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            "$AGENT_TOOLSDIRECTORY"
+          sudo docker image prune --all --force || true
+          sudo apt-get clean
+          df -h
+
+      - name: 拉取当前编译仓库（用于读取可选自定义补丁/配置）
+        uses: actions/checkout@v4
+        with:
+          path: builder
+
+      - name: 拉取上游 fxfall/ZWRT 最新源码
+        uses: actions/checkout@v4
+        with:
+          repository: fxfall/ZWRT
+          ref: ${{ inputs.branch || 'next' }}
+          fetch-depth: 1
+          path: zwrt
+
+      - name: 记录上游提交信息
+        id: meta
+        working-directory: zwrt
+        run: |
+          SHA_SHORT=$(git rev-parse --short HEAD)
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          BUILD_DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          BUILD_TIME=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S CST')
+          echo "sha=${SHA_SHORT}" >> "$GITHUB_OUTPUT"
+          echo "date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+          echo "time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+          {
+            echo "UPSTREAM_BRANCH=${{ inputs.branch || 'next' }}"
+            echo "UPSTREAM_SHA=${SHA_SHORT}"
+            echo "UPSTREAM_MSG=${COMMIT_MSG}"
+            echo "BUILD_DATE=${BUILD_DATE}"
+            echo "BUILD_TIME=${BUILD_TIME}"
+          } > "$GITHUB_WORKSPACE/upstream-meta.env"
+
+      - name: 安装 Ubuntu 24.04 编译依赖
+        run: |
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev lld llvm \
+            ninja-build p7zip-full patch pkgconf python3 python3-pip python3-ply \
+            python3-docutils python3-pyelftools python3-setuptools qemu-utils re2c \
+            rsync squashfs-tools swig texinfo unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: 应用可选自定义补丁（builder/patches/*.patch）
+        working-directory: zwrt
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/builder/patches" ]; then
+            for p in "$GITHUB_WORKSPACE/builder/patches"/*.patch; do
+              [ -f "$p" ] || continue
+              echo "Applying patch: $(basename "$p")"
+              git apply "$p"
+            done
+          fi
+
+      - name: 更新并安装 Feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 生成全机型多配置 .config
+        working-directory: zwrt
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_${{ matrix.target }}=y
+          CONFIG_TARGET_${{ matrix.target }}_${{ matrix.subtarget }}=y
+          CONFIG_TARGET_MULTI_PROFILE=y
+          CONFIG_TARGET_ALL_PROFILES=y
+          CONFIG_TARGET_PER_DEVICE_ROOTFS=y
+          EOF
+
+          if [ "${{ inputs.enable_ccache != false }}" = "true" ]; then
+            echo "CONFIG_CCACHE=y" >> .config
+          fi
+
+          # 可选：在仓库放置 configs/common.config 或 configs/<target>-<subtarget>.config 追加插件
+          for cfg in \
+            "$GITHUB_WORKSPACE/builder/configs/common.config" \
+            "$GITHUB_WORKSPACE/builder/configs/${{ matrix.name }}.config"; do
+            if [ -f "$cfg" ]; then
+              echo "Appending $cfg"
+              cat "$cfg" >> .config
+            fi
+          done
+
+          make defconfig
+
+      - name: 缓存源码包 dl/ 与 ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            zwrt/dl
+            zwrt/.ccache
+          key: zwrt-${{ matrix.name }}-${{ hashFiles('zwrt/feeds.conf.default', 'zwrt/target/linux/generic/kernel-*') }}-${{ steps.meta.outputs.date }}
+          restore-keys: |
+            zwrt-${{ matrix.name }}-${{ hashFiles('zwrt/feeds.conf.default', 'zwrt/target/linux/generic/kernel-*') }}-
+            zwrt-${{ matrix.name }}-
+
+      - name: 下载源码包
+        working-directory: zwrt
+        run: |
+          make download -j8 || make download -j1 V=s
+          find dl -size -1024c -exec ls -l {} \; -delete
+
+      - name: 编译全机型固件
+        working-directory: zwrt
+        run: |
+          echo "Using $(nproc) CPU cores..."
+          make -j$(nproc) || make -j1 V=s
+
+      - name: 整理固件产物
+        run: |
+          SRC="$GITHUB_WORKSPACE/zwrt/bin/targets/${{ matrix.target }}/${{ matrix.subtarget }}"
+          OUT="$GITHUB_WORKSPACE/out/${{ matrix.name }}"
+          mkdir -p "$OUT"
+
+          find "$SRC" -maxdepth 1 -type f \( \
+            -name '*.bin' -o -name '*.itb' -o -name '*.img' -o -name '*.img.gz' \
+            -o -name '*.tar' -o -name '*.ubi' -o -name 'sha256sums' -o -name 'profiles.json' \
+          \) -exec cp -v {} "$OUT/" \;
+
+          cp "$GITHUB_WORKSPACE/upstream-meta.env" "$OUT/upstream-meta.env"
+          ls -lh "$OUT"
+
+      - name: 上传当前架构产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.name }}
+          path: out/${{ matrix.name }}
+          retention-days: 3
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: always() && (needs.build.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载全部编译产物
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: firmware-*
+
+      - name: 汇总发布文件并生成 Release 说明
+        id: prep
+        run: |
+          mkdir -p release-files
+          META_FILE=$(find artifacts -name 'upstream-meta.env' | head -n 1)
+          source "$META_FILE"
+
+          for dir in artifacts/firmware-*; do
+            [ -d "$dir" ] || continue
+            arch=$(basename "$dir" | sed 's/^firmware-//')
+            for f in "$dir"/*; do
+              [ -f "$f" ] || continue
+              base=$(basename "$f")
+              case "$base" in
+                upstream-meta.env) continue ;;
+                sha256sums|profiles.json)
+                  cp "$f" "release-files/${arch}-${base}"
+                  ;;
+                *)
+                  cp "$f" "release-files/${base}"
+                  ;;
+              esac
+            done
+          done
+
+          TAG="zwrt-${BUILD_DATE}-${UPSTREAM_SHA}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "title=ZWRT Daily ${BUILD_DATE} (${UPSTREAM_SHA})" >> "$GITHUB_OUTPUT"
+
+          cat > release-notes.md <<EOF
+          ## ZWRT 每日自动构建
+
+          - **上游仓库**：\`fxfall/ZWRT\` (\`${UPSTREAM_BRANCH}\`)
+          - **上游提交**：[\`${UPSTREAM_SHA}\`](https://github.com/fxfall/ZWRT/commit/${UPSTREAM_SHA}) — ${UPSTREAM_MSG}
+          - **构建时间**：${BUILD_TIME}
+          - **包含文件数**：$(ls -1 release-files | wc -l)
+          EOF
+
+      - name: 发布到 GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.prep.outputs.tag }}
+          name: ${{ steps.prep.outputs.title }}
+          body_path: release-notes.md
+          files: release-files/*
+          make_latest: true
